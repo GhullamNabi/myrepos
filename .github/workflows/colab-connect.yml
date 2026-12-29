@@ -18,21 +18,6 @@ on:
         required: false
         default: ''
         type: string
-      use_colab_gpu:
-        description: 'Run self-hosted colab-gpu job (T4)'
-        required: false
-        type: boolean
-        default: false
-      call_colab_gpu_api:
-        description: 'Call the Colab GPU API from this Ubuntu job (requires Cell 1 running on Colab)'
-        required: false
-        type: boolean
-        default: true
-      gpu_command:
-        description: 'Command to run on the Colab T4 via the GPU API (leave empty to just verify connectivity)'
-        required: false
-        default: ''
-        type: string
 
 permissions:
   contents: read
@@ -42,12 +27,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # ==================================================================
-  # Job 1: Ubuntu 24.04 LTS VPS — runs on GitHub-hosted ubuntu-24.04
-  # ==================================================================
   ubuntu-vps:
     runs-on: ubuntu-24.04
-    timeout-minutes: 360 # 6 hours max on GitHub-hosted runners
+    timeout-minutes: 360
     steps:
       - name: Validate secrets
         env:
@@ -61,9 +43,6 @@ jobs:
       - name: Verify Ubuntu version
         run: lsb_release -a
 
-      # ---------------------------------------------------------------
-      # 1. Install XFCE Desktop + xRDP + OpenSSH
-      # ---------------------------------------------------------------
       - name: Install Desktop (XFCE4), xRDP, and SSH
         timeout-minutes: 10
         run: |
@@ -73,16 +52,12 @@ jobs:
             xfce4 xfce4-goodies xrdp dbus-x11 xorgxrdp \
             openssh-server curl jq unzip htop
 
-          # Configure xRDP to launch XFCE
           echo "xfce4-session" | sudo tee /etc/skel/.xsession > /dev/null
           sudo adduser xrdp ssl-cert
           sudo sed -i 's/^new_cursors=true/new_cursors=false/' /etc/xrdp/xrdp.ini
           sudo systemctl enable --now xrdp
           sudo systemctl enable --now ssh
 
-      # ---------------------------------------------------------------
-      # 2. Optional apt packages from workflow_dispatch
-      # ---------------------------------------------------------------
       - name: Install requested apt packages
         env:
           APPS: ${{ inputs.apps_to_install }}
@@ -96,9 +71,6 @@ jobs:
           echo "Installing: $PKGS"
           sudo apt-get install -y -qq $PKGS || echo "⚠️ Some packages failed to install — continuing."
 
-      # ---------------------------------------------------------------
-      # 3. Create VPS User (RDP & SSH)
-      # ---------------------------------------------------------------
       - name: Create Linux user with sudo & password
         env:
           CUSTOM_USER: ${{ inputs.vps_user }}
@@ -118,11 +90,9 @@ jobs:
             echo "$USERNAME:$PASSWORD" | sudo chpasswd
           fi
 
-          # Ensure XFCE session file exists for this user
           echo "xfce4-session" | sudo tee "/home/$USERNAME/.xsession" > /dev/null
           sudo chown "$USERNAME:$USERNAME" "/home/$USERNAME/.xsession"
 
-          # Enable password authentication for SSH
           sudo sed -i 's/^#*PasswordAuthentication .*/PasswordAuthentication yes/' /etc/ssh/sshd_config
           sudo systemctl restart ssh
           sudo systemctl restart xrdp
@@ -130,9 +100,6 @@ jobs:
           echo "VPS_USER=$USERNAME" >> "$GITHUB_ENV"
           echo "VPS_PASS=$PASSWORD" >> "$GITHUB_ENV"
 
-      # ---------------------------------------------------------------
-      # 4. Install & Connect Tailscale
-      # ---------------------------------------------------------------
       - name: Install Tailscale
         run: curl -fsSL https://tailscale.com/install.sh | sh
 
@@ -154,65 +121,6 @@ jobs:
           echo "TAILSCALE_IP=$TS_IP" >> "$GITHUB_ENV"
           echo "Tailscale IP: $TS_IP"
 
-      # ---------------------------------------------------------------
-      # 5. Call Colab GPU API (from Ubuntu)
-      # ---------------------------------------------------------------
-      - name: Call Colab GPU API
-        if: inputs.call_colab_gpu_api
-        continue-on-error: true
-        env:
-          GPU_API_KEY: ${{ secrets.GPU_API_KEY }}
-          GPU_API_HOST: colab-ace
-          GPU_API_PORT: '8000'
-          GPU_COMMAND: ${{ inputs.gpu_command }}
-        run: |
-          if [ -z "$GPU_API_KEY" ]; then
-            echo "::error::GPU_API_KEY secret is missing."
-            exit 1
-          fi
-
-          BASE=""
-          for i in $(seq 1 30); do
-            CANDIDATES=("http://${GPU_API_HOST}:${GPU_API_PORT}")
-            PEER_IP=$(tailscale status --json 2>/dev/null | jq -r ".Peer[]? | select(.HostName == \"${GPU_API_HOST}\" or (.DNSName // \"\" | contains(\"${GPU_API_HOST}\"))) | .TailscaleIPs[0]" | head -n1 || true)
-            if [ -n "$PEER_IP" ] && [ "$PEER_IP" != "null" ]; then
-              CANDIDATES+=("http://${PEER_IP}:${GPU_API_PORT}")
-            fi
-
-            for C in "${CANDIDATES[@]}"; do
-              if curl -sf --max-time 3 -H "x-api-key: $GPU_API_KEY" "$C/health" | grep -q '"ok"'; then
-                BASE="$C"
-                break 2
-              fi
-            done
-            echo "[$i/30] waiting for Colab GPU API at ${GPU_API_HOST}:${GPU_API_PORT}..."
-            sleep 2
-          done
-
-          if [ -z "$BASE" ]; then
-            echo "::error::Colab GPU API unreachable. Make sure Cell 1 is running on Colab."
-            exit 1
-          fi
-
-          echo "✅ GPU API base: $BASE"
-          echo "GPU_API_URL=$BASE" >> "$GITHUB_ENV"
-
-          echo "=== /health ==="
-          curl -sf -H "x-api-key: $GPU_API_KEY" "$BASE/health" | jq .
-
-          echo "=== /gpu (nvidia-smi) ==="
-          curl -sf -H "x-api-key: $GPU_API_KEY" "$BASE/gpu" | jq -r '.stdout'
-
-          if [ -n "$GPU_COMMAND" ]; then
-            echo "=== POST /run: $GPU_COMMAND ==="
-            PAYLOAD=$(jq -n --arg cmd "$GPU_COMMAND" '{command: $cmd, timeout: 600}')
-            curl -sf -X POST -H "x-api-key: $GPU_API_KEY" -H "Content-Type: application/json" \
-              -d "$PAYLOAD" "$BASE/run" | jq -r '"--- stdout ---\n" + .stdout + "\n--- stderr ---\n" + .stderr + "\n--- exit: " + (.returncode|tostring)'
-          fi
-
-      # ---------------------------------------------------------------
-      # 6. Keep session alive
-      # ---------------------------------------------------------------
       - name: Maintain Connection
         env:
           MINUTES: ${{ inputs.session_minutes }}
@@ -224,11 +132,6 @@ jobs:
           echo "Password     : $VPS_PASS"
           echo "RDP          : $TAILSCALE_IP:3389 (use Microsoft Remote Desktop / Remmina)"
           echo "SSH          : ssh $VPS_USER@$TAILSCALE_IP"
-          if [ -n "$GPU_API_URL" ]; then
-            echo "Colab GPU API: $GPU_API_URL"
-          else
-            echo "Colab GPU API: http://colab-ace:8000 (not reachable during setup)"
-          fi
           echo "==============================="
           echo ""
 
@@ -239,74 +142,8 @@ jobs:
             sleep 60
           done
 
-      # ---------------------------------------------------------------
-      # 7. Clean up Tailscale
-      # ---------------------------------------------------------------
       - name: Clean Up Tailscale Session
         if: always()
         run: |
           sudo tailscale logout || true
           echo "Session ended."
-
-  # ==================================================================
-  # Job 2: Self-hosted colab-gpu — runs ON Colab, uses local T4
-  # ==================================================================
-  colab-gpu:
-    if: ${{ inputs.use_colab_gpu }}
-    runs-on: [self-hosted, colab, rdp]
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Runner identity
-        run: |
-          echo "=== Runner ==="
-          uname -a
-          whoami
-          hostname
-
-      - name: GPU check (nvidia-smi)
-        run: |
-          echo "=== nvidia-smi ==="
-          nvidia-smi || echo "nvidia-smi not available"
-          echo
-          echo "=== GPU devices ==="
-          ls -la /dev/nvidia* 2>/dev/null || echo "no /dev/nvidia* devices"
-
-      - name: PyTorch CUDA check
-        run: |
-          python3 - <<'PYEOF' || true
-          import sys
-          print("Python:", sys.version.split()[0])
-          try:
-              import torch
-              print("torch:", torch.__version__)
-              print("cuda available:", torch.cuda.is_available())
-              if torch.cuda.is_available():
-                  print("device count:", torch.cuda.device_count())
-                  print("device 0 name:", torch.cuda.get_device_name(0))
-                  print("capability:", torch.cuda.get_device_capability(0))
-                  x = torch.randn(2000, 2000, device="cuda")
-                  y = x @ x.T
-                  print("matmul ok | mean:", float(y.mean().item()))
-              else:
-                  print("CUDA NOT AVAILABLE")
-          except ImportError:
-              print("torch not installed")
-          except Exception as e:
-              print("error:", type(e).__name__, e)
-          PYEOF
-
-      - name: Colab RDP state
-        run: |
-          if [ -f /content/colab_rdp_state.json ]; then
-            cat /content/colab_rdp_state.json
-          else
-            echo "No /content/colab_rdp_state.json — did you run Cell 1?"
-          fi
-
-      - name: GPU work (placeholder)
-        run: |
-          echo "Your direct GPU job runs here on the Colab machine."
-          ls -la /content/ 2>/dev/null | head -30
